@@ -1,0 +1,90 @@
+#include "driver/ledc.h"         // Librería para control de PWM
+#include "esp_adc/adc_oneshot.h" // Librería para ADC
+#include "esp_err.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <stdio.h>
+
+
+// Configuración de Entrada Analógica (ADC)
+#define EJEMPLO_ADC_GPIO ADC_CHANNEL_4 // Canal ADC para el ESP32-C6 (GPIO 4)
+#define ADC_ATTEN ADC_ATTEN_DB_12      // Rango de voltaje de 0 a 3.3v
+
+
+// Configuración de Salida Analógica PWM
+#define LEDC_OUTPUT_IO (2)          // Pin GPIO donde se conecta el LED (GPIO 2)
+#define LEDC_CHANNEL LEDC_CHANNEL_0 // Canal 0 de PWM
+#define LEDC_MODE LEDC_LOW_SPEED_MODE // Modo de velocidad para ESP32-C6
+#define LEDC_TIMER LEDC_TIMER_0
+#define LEDC_DUTY_RES LEDC_TIMER_12_BIT // Resolución de 12 bits (0 - 4095)
+#define LEDC_FREQUENCY (5000)           // Frecuencia PWM de 5 kHz
+
+
+void app_main(void) {
+  // Configurar el temporizador y canal PWM (LEDC)
+  ledc_timer_config_t ledc_timer = {
+      .speed_mode = LEDC_MODE,
+      .timer_num = LEDC_TIMER,
+      .duty_resolution = LEDC_DUTY_RES,
+      .freq_hz = LEDC_FREQUENCY,
+      .clk_cfg = LEDC_AUTO_CLK,
+  };
+  ESP_ERROR_CHECK(ledc_timer_config(&ledc_timer));
+
+
+  ledc_channel_config_t ledc_channel = {
+      .speed_mode = LEDC_MODE,
+      .channel = LEDC_CHANNEL,
+      .timer_sel = LEDC_TIMER,
+      .intr_type = LEDC_INTR_DISABLE,
+      .gpio_num = LEDC_OUTPUT_IO,
+      .duty = 0, // Inicia con el LED apagado
+      .hpoint = 0,
+  };
+  ESP_ERROR_CHECK(ledc_channel_config(&ledc_channel));
+
+
+  // Configurar la unidad ADC (ADC1)
+  adc_oneshot_unit_handle_t adc1_handle;
+  adc_oneshot_unit_init_cfg_t init_config1 = {
+      .unit_id = ADC_UNIT_1,
+      .clk_src = 0, // 0 asigna el reloj por defecto
+  };
+  ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config1, &adc1_handle));
+
+
+  // Configurar el canal analógico
+  adc_oneshot_chan_cfg_t config = {
+      .bitwidth = ADC_BITWIDTH_DEFAULT, // Resolución por defecto de 12 bits
+      .atten = ADC_ATTEN,               // Rango de voltaje (0V a 3.3V)
+  };
+  ESP_ERROR_CHECK(
+      adc_oneshot_config_channel(adc1_handle, EJEMPLO_ADC_GPIO, &config));
+
+
+  int raw_value = 0;
+
+
+  while (1) {
+    // Leer el valor analógico del potenciómetro (0 - 4095)
+    ESP_ERROR_CHECK(
+        adc_oneshot_read(adc1_handle, EJEMPLO_ADC_GPIO, &raw_value));
+
+
+    // Enviar la lectura analógica para regular el brillo
+    ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_CHANNEL, raw_value));
+    ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_CHANNEL));
+
+
+    // valores en el monitor serial
+    printf("Valor ADC leído: %d | Voltaje: %.2f V | Duty PWM (Brillo): %d "
+           "(%.1f%%)\n",
+           raw_value, raw_value * 3.3 / 4095.0, raw_value,
+           (raw_value * 100.0) / 4095.0);
+
+
+    // Pausa de 100 ms al girar el potenciómetro
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
