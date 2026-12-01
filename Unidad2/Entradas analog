@@ -1,0 +1,73 @@
+#include <stdio.h>              // Librería estándar de C para entrada/salida (ej. printf)
+#include "freertos/FreeRTOS.h"  // Núcleo del sistema operativo (FreeRTOS) que usa el ESP32
+#include "freertos/task.h"      // Permite usar pausas como vTaskDelay() para no saturar el procesador
+#include "driver/gpio.h"        // Controlador para manejar los pines digitales (GPIO) del ESP32-C6
+
+
+// --- DEFINICIÓN DE PINES ---
+#define LED_PIN GPIO_NUM_2      // Pin GPIO 2 conectado al LED (salida digital)
+#define BTN_PIN GPIO_NUM_3      // Pin GPIO 3 conectado al pulsador (entrada digital)
+
+
+// app_main es la función principal donde inicia nuestro programa en ESP-IDF
+void app_main(void)
+{
+    // Variable para guardar el estado del botón (0 = suelto, 1 = presionado)
+    int led_state = 0;
+
+
+    // 1. CONFIGURACIÓN DEL PIN DEL LED (SALIDA DIGITAL)
+   
+    // Reinicia el pin del LED para dejarlo en un estado limpio antes de configurarlo
+    gpio_reset_pin(LED_PIN);
+
+
+    // Configura el pin del LED como SALIDA para enviar 0V (apagado) o 3.3V (encendido)
+    gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
+
+
+    // Empezamos con el LED apagado (nivel bajo = 0)
+    gpio_set_level(LED_PIN, led_state);
+
+
+   
+    // 2. CONFIGURACIÓN DEL PIN DEL PULSADOR (ENTRADA + PULL-DOWN INTERNO)
+   
+    // Reinicia el pin del pulsador a su estado por defecto
+    // (Nota: gpio_reset_pin activa el pull-up por defecto, por eso abajo lo cambiamos a pull-down)
+    gpio_reset_pin(BTN_PIN);
+
+
+    // Configura el pin del pulsador como ENTRADA para leer si recibe voltaje o no
+    gpio_set_direction(BTN_PIN, GPIO_MODE_INPUT);
+
+
+    // Activa ÚNICAMENTE la resistencia PULL-DOWN interna del ESP32-C6 y desactiva el pull-up.
+    // Esto reemplaza la resistencia física: mantiene la lectura en 0 cuando el botón no se presiona
+    // y evita que el pin lea valores aleatorios por ruido eléctrico.
+    gpio_set_pull_mode(BTN_PIN, GPIO_PULLDOWN_ONLY);
+
+
+    // 3. BUCLE INFINITO (SE EJECUTA CONTINUAMENTE)
+    while (1)
+    {
+        // Lee el nivel lógico actual del pulsador:
+        // - Devuelve 0 si NO está presionado (la resistencia pull-down interna lo jala a GND)
+        // - Devuelve 1 si SÍ está presionado (el botón conecta el pin a 3.3V)
+        led_state = gpio_get_level(BTN_PIN);
+
+
+        // Manda ese mismo estado al LED:
+        // - Si led_state es 1 -> enciende el LED
+        // - Si led_state es 0 -> apaga el LED
+        gpio_set_level(LED_PIN, led_state);
+
+
+        // Pausa de 10 milisegundos para dejar respirar al procesador
+        // y evitar que se active el Watchdog (reinicio automático por tarea bloqueada)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+
+
