@@ -1,0 +1,326 @@
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdlib.h>
+
+
+#include "esp_wifi.h"
+#include "esp_system.h"
+#include "nvs_flash.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "protocol_examples_common.h" // Facilita la conexión Wi-Fi rápida en ejemplos
+
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "freertos/queue.h"
+#include "freertos/event_groups.h"
+
+
+#include "lwip/sockets.h"
+#include "lwip/dns.h"
+#include "lwip/netdb.h"
+
+
+#include "esp_log.h"
+#include "mqtt_client.h"
+#include "driver/temperature_sensor.h"
+#include "driver/gpio.h"
+
+
+static const char *TAG = "MQTT_THINGSPEAK_C6";
+
+
+// Configuración de Credenciales de ThingSpeak
+#define TS_BROKER_URI  "mqtt://mqtt3.thingspeak.com:1883"
+#define TS_CLIENT_ID   "EzEWPRYQBiQSDBMrFwIMOT0"
+#define TS_USERNAME    "EzEWPRYQBiQSDBMrFwIMOT0"
+#define TS_PASSWORD    "GZbXCqLe7miyL+NsvmIH02/+"
+#define TS_CHANNEL_ID  "3601223"
+
+
+// Pin GPIO digital a controlar desde el Suscriptor
+#define CONTROL_GPIO_PIN    GPIO_NUM_8
+
+
+// Intervalo de publicación (ThingSpeak gratuito requiere >= 15 segundos entre envíos)
+#define PUBLISH_INTERVAL_MS 20000
+
+
+// Variables globales y objetos de sincronización de FreeRTOS
+static esp_mqtt_client_handle_t client = NULL;
+static temperature_sensor_handle_t temp_sensor = NULL;
+static EventGroupHandle_t mqtt_event_group;
+static QueueHandle_t rx_command_queue;
+
+
+#define MQTT_CONNECTED_BIT BIT0
+
+
+// Estructura para enviar los payloads recibidos a la tarea procesadora de comandos
+typedef struct {
+    char data[256];
+    int len;
+} mqtt_rx_msg_t;
+
+
+// Inicialización del GPIO de Salida
+static void init_control_gpio(void) {
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << CONTROL_GPIO_PIN),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+    gpio_set_level(CONTROL_GPIO_PIN, 0);
+    ESP_LOGI(TAG, "GPIO %d configurado como salida digital (Estado inicial: 0 / OFF)", CONTROL_GPIO_PIN);
+}
+
+
+// Inicialización del Sensor de Temperatura Interno del ESP32-C6
+static void init_internal_temp_sensor(void) {
+    ESP_LOGI(TAG, "Inicializando sensor de temperatura interno del ESP32-C6...");
+    temperature_sensor_config_t temp_sensor_config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 50);
+    ESP_ERROR_CHECK(temperature_sensor_install(&temp_sensor_config, &temp_sensor));
+    ESP_ERROR_CHECK(temperature_sensor_enable(temp_sensor));
+    ESP_LOGI(TAG, "Sensor de temperatura interno habilitado (rango optimizado: 10°C a 50°C)");
+}
+
+
+// Tarea FreeRTOS 1: Publicador Periódico de Temperatura (field1)
+static void publisher_task(void *pvParameters) {
+    char payload[64];
+    char topic[64];
+    float tsens_value = 0.0f;
+
+
+    snprintf(topic, sizeof(topic), "channels/%s/publish", TS_CHANNEL_ID);
+
+
+    while (1) {
+        // Esperar a que el cliente MQTT esté conectado al Broker
+        xEventGroupWaitBits(mqtt_event_group, MQTT_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+
+
+        // Leer la temperatura real en °C desde el sensor interno del ESP32
+        if (temperature_sensor_get_celsius(temp_sensor, &tsens_value) == ESP_OK) {
+            ESP_LOGI(TAG, "[Publicador] Temperatura medida en ESP32-C6: %.2f °C", tsens_value);
+
+
+            // Construir payload en formato URL-encoded que acepta ThingSpeak
+            snprintf(payload, sizeof(payload), "field1=%.2f&status=MQTTPublish", tsens_value);
+
+
+            // Publicar mensaje (QoS=0, Retain=0)
+            int msg_id = esp_mqtt_client_publish(client, topic, payload, 0, 0, 0);
+            ESP_LOGI(TAG, "[Publicador] Publicado en '%s' -> '%s' (msg_id=%d)", topic, payload, msg_id);
+        } else {
+            ESP_LOGE(TAG, "[Publicador] Error al leer el sensor de temperatura interno");
+        }
+
+
+        // Esperar antes de la siguiente publicación para respetar el límite de ThingSpeak
+        vTaskDelay(pdMS_TO_TICKS(PUBLISH_INTERVAL_MS));
+    }
+}
+
+
+// Tarea FreeRTOS 2: Procesador (Parser) del Suscriptor y Control de GPIO
+static void subscriber_control_task(void *pvParameters) {
+    mqtt_rx_msg_t rx_msg;
+
+
+    while (1) {
+        if (xQueueReceive(rx_command_queue, &rx_msg, portMAX_DELAY) == pdTRUE) {
+            ESP_LOGI(TAG, "[Suscriptor] Procesando payload recibido: %s", rx_msg.data);
+
+
+            // 1. Búsqueda directa de formato URL-encoded ("field1=1", "field1=0", "field2=1", etc.)
+            // 2. Búsqueda compatible con JSON de ThingSpeak (ej. "\"field1\":\"1\"" o "\"field2\":\"1\"")
+            if (strstr(rx_msg.data, "field1=1") != NULL ||
+                strstr(rx_msg.data, "field2=1") != NULL ||
+                strstr(rx_msg.data, "\"field1\":\"1\"") != NULL ||
+                strstr(rx_msg.data, "\"field2\":\"1\"") != NULL ||
+                strstr(rx_msg.data, "CMD=ON") != NULL) {
+
+
+                gpio_set_level(CONTROL_GPIO_PIN, 1);
+                ESP_LOGI(TAG, ">>> Acción ejecutada: Comando de ENCENDIDO detectado -> GPIO %d = HIGH (1)", CONTROL_GPIO_PIN);
+
+
+            } else if (strstr(rx_msg.data, "field1=0") != NULL ||
+                       strstr(rx_msg.data, "field2=0") != NULL ||
+                       strstr(rx_msg.data, "\"field1\":\"0\"") != NULL ||
+                       strstr(rx_msg.data, "\"field2\":\"0\"") != NULL ||
+                       strstr(rx_msg.data, "CMD=OFF") != NULL) {
+
+
+                gpio_set_level(CONTROL_GPIO_PIN, 0);
+                ESP_LOGI(TAG, ">>> Acción ejecutada: Comando de APAGADO detectado -> GPIO %d = LOW (0)", CONTROL_GPIO_PIN);
+
+
+            } else {
+                // Opcional: Si se recibe una temperatura numérica en field1, evaluar umbral (ej. > 30°C enciende GPIO)
+                const char *field1_json = strstr(rx_msg.data, "\"field1\":\"");
+                const char *field1_url  = strstr(rx_msg.data, "field1=");
+                float val = 0.0f;
+                bool parsed = false;
+
+
+                if (field1_json != NULL) {
+                    val = strtof(field1_json + 10, NULL);
+                    parsed = true;
+                } else if (field1_url != NULL) {
+                    val = strtof(field1_url + 7, NULL);
+                    parsed = true;
+                }
+
+
+                if (parsed) {
+                    ESP_LOGI(TAG, "[Suscriptor] Valor numérico detectado en field1: %.2f", val);
+                    if (val >= 30.0f) {
+                        gpio_set_level(CONTROL_GPIO_PIN, 1);
+                        ESP_LOGI(TAG, ">>> Alerta de temperatura (>= 30.0°C): GPIO %d ENCENDIDO (1)", CONTROL_GPIO_PIN);
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// Manejador de Eventos MQTT (Publicador + Suscriptor Asíncrono)
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data) {
+    esp_mqtt_event_handle_t event = event_data;
+    char topic_buffer[128];
+
+
+    switch ((esp_mqtt_event_id_t)event_id) {
+        case MQTT_EVENT_CONNECTED:
+            ESP_LOGI(TAG, "Conectado exitosamente al Broker de ThingSpeak");
+
+
+            // Construimos el tópico de suscripción para ThingSpeak
+            snprintf(topic_buffer, sizeof(topic_buffer), "channels/%s/subscribe", TS_CHANNEL_ID);
+
+
+            // Nos suscribimos con QoS 0
+            int sub_id = esp_mqtt_client_subscribe(client, topic_buffer, 0);
+            ESP_LOGI(TAG, "Suscripción enviada a '%s', ID de mensaje: %d", topic_buffer, sub_id);
+
+
+            // Notificar a la tarea publicadora de FreeRTOS que la conexión está activa
+            xEventGroupSetBits(mqtt_event_group, MQTT_CONNECTED_BIT);
+            break;
+
+
+        case MQTT_EVENT_SUBSCRIBED:
+            ESP_LOGI(TAG, "Suscripción confirmada por el Broker. Esperando datos y publicando telemetría...");
+            break;
+
+
+        case MQTT_EVENT_PUBLISHED:
+            ESP_LOGI(TAG, "Confirmación de publicación MQTT, msg_id=%d", event->msg_id);
+            break;
+
+
+        case MQTT_EVENT_DATA:
+            ESP_LOGI(TAG, "¡NOTIFICACIÓN RECIBIDA DESDE EL BROKER!");
+
+
+            // Imprimir el tópico de donde provienen los datos
+            printf("Tópico: %.*s\r\n", event->topic_len, event->topic);
+
+
+            // Imprimir el contenido del mensaje (Payload)
+            printf("Datos recibidos: %.*s\r\n", event->data_len, event->data);
+
+
+            // Enviar los datos a la cola para que la tarea de control en FreeRTOS los procese
+            if (event->data_len > 0) {
+                mqtt_rx_msg_t msg;
+                int copy_len = (event->data_len < (int)sizeof(msg.data) - 1) ? event->data_len : (int)(sizeof(msg.data) - 1);
+                memcpy(msg.data, event->data, copy_len);
+                msg.data[copy_len] = '\0';
+                msg.len = copy_len;
+                xQueueSend(rx_command_queue, &msg, 0);
+            }
+            break;
+
+
+        case MQTT_EVENT_DISCONNECTED:
+            ESP_LOGW(TAG, "Desconectado del Broker. Limpiando bandera y esperando reconexión...");
+            xEventGroupClearBits(mqtt_event_group, MQTT_CONNECTED_BIT);
+            break;
+
+
+        case MQTT_EVENT_ERROR:
+            ESP_LOGE(TAG, "Error en el evento MQTT");
+            break;
+
+
+        default:
+            break;
+    }
+}
+
+
+// Función Principal app_main
+void app_main(void) {
+    ESP_LOGI(TAG, "Iniciando ESP32-C6 (Modo Integrado Publicador + Suscriptor con FreeRTOS)...");
+
+
+    // 1. Inicializar memoria NVS requerida por la pila Wi-Fi
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+
+    // Inicializar periféricos del ESP32-C6 (GPIO y Sensor de Temperatura Interno)
+    init_control_gpio();
+    init_internal_temp_sensor();
+
+
+    // Crear objetos de sincronización de FreeRTOS
+    mqtt_event_group = xEventGroupCreate();
+    rx_command_queue = xQueueCreate(5, sizeof(mqtt_rx_msg_t));
+
+
+    // Inicializar interfaz de red y bucle de eventos
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+
+    // Conexión Wi-Fi integrada de ESP-IDF (Configurar SSID/Password mediante idf.py menuconfig)
+    ESP_ERROR_CHECK(example_connect());
+
+
+    // Configuración del cliente MQTT de Espressif
+    esp_mqtt_client_config_t mqtt_cfg = {
+        .broker.address.uri = TS_BROKER_URI,
+        .credentials.client_id = TS_CLIENT_ID,
+        .credentials.username = TS_USERNAME,
+        .credentials.authentication.password = TS_PASSWORD,
+    };
+
+
+    client = esp_mqtt_client_init(&mqtt_cfg);
+    esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+    esp_mqtt_client_start(client);
+
+
+    //Crear tareas en paralelo con FreeRTOS
+    xTaskCreate(publisher_task, "mqtt_pub_task", 4096, NULL, 5, NULL);
+    xTaskCreate(subscriber_control_task, "mqtt_sub_ctrl_task", 4096, NULL, 5, NULL);
+}
+
+
+
