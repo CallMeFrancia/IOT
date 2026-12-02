@@ -1,0 +1,43 @@
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "esp_log.h"
+static const char *TAG = "SISTEMA";
+typedef struct {
+int id_lectura;
+float temperatura;
+} datos_sensor_t;
+QueueHandle_t cola_sensor = NULL;
+// TAREA 1: Productora
+void vTareaProductora(void *pvParameters) {
+int contador = 0;
+
+datos_sensor_t muestra;
+while (1) {
+contador++;
+muestra.id_lectura = contador;
+muestra.temperatura = 22.5f + (contador % 5);
+ESP_LOGI("PRODUCTOR", "Enviando lectura #%d a la cola...", muestra.id_lectura);
+if (xQueueSend(cola_sensor, &muestra, 0) != pdPASS) {
+ESP_LOGE("PRODUCTOR", "¡Error! La cola está llena.");
+}
+vTaskDelay(pdMS_TO_TICKS(2000));
+}
+}
+// TAREA 2: Consumidora
+void vTareaConsumidora(void *pvParameters) {
+datos_sensor_t dato_recibido;
+while (1) {
+// Bloqueo indefinido hasta recibir datos (portMAX_DELAY)
+if (xQueueReceive(cola_sensor, &dato_recibido, portMAX_DELAY) == pdPASS) {
+ESP_LOGW("CONSUMIDOR", "¡Dato recibido! ID: %d, Temp: %.2f °C",
+dato_recibido.id_lectura, dato_recibido.temperatura);
+}
+}
+}
+void app_main(void) {
+ESP_LOGI(TAG, "Iniciando sistema de colas en un solo núcleo...");
+cola_sensor = xQueueCreate(5, sizeof(datos_sensor_t));
+if (cola_sensor != NULL) {
+xTaskCreate(vTareaConsumidora, "Consumidor
